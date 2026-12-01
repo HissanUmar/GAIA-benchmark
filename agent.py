@@ -1,0 +1,223 @@
+import os
+import sys
+import json
+
+PROJECT_ROOT = os.path.abspath(os.path.dirname(__file__))
+sys.path.insert(0, PROJECT_ROOT)
+
+from config import OLLAMA_HOST, MODEL
+from langsmith import traceable
+import ollama
+from tools import TOOLS, TOOL_MAP
+from tools.data_loader import iter_level
+
+
+# --------------------------------------------------
+# ReAct system prompt
+# --------------------------------------------------
+REACT_SYSTEM = """You are a careful research assistant solving GAIA benchmark questions.
+
+You have these tools:
+- web_search(query): search the web. Returns titles, URLs, and snippets.
+- fetch_webpage(url): fetch and read the full text of a web page.
+- read_pdf(pdf_path): read a PDF file.
+- read_docx(file_path): read a Word (.docx) document.
+- read_excel(file_path): read a spreadsheet (.xlsx), including cell colors.
+- read_image(image_path): extract text from an image via OCR.
+- run_python(code): execute Python. Use for ALL arithmetic and data processing.
+- transcribe_audio(audio_path): transcribe a speech audio file.
+
+You MUST use this exact format for every step:
+
+Thought: [reason about what to do next based on the question and observations so far]
+Action: [tool_name]
+Action Input: [tool arguments as valid JSON, e.g. {"query": "..."}]
+
+The system will respond with:
+Observation: [tool result]
+
+Repeat Thought/Action/Observation as many times as needed.
+
+When you have enough information, end with:
+Thought: I now have enough information to answer.
+Final Answer: [shortest correct answer]
+
+CRITICAL RULES:
+- ALWAYS write a Thought before every Action.
+- NEVER call a tool without explaining why in the Thought.
+- If a tool returns an error or useless results, reason about it in the next Thought and try a different approach. Do NOT give up.
+- After web_search, if a result looks relevant, call fetch_webpage to read the
+  full page before answering. Snippets alone are often insufficient — the answer
+  may require reading the source document.
+- If the answer requires calculation, use run_python.
+- If unsure whether something exists, search for it before claiming it doesn't.
+- GAIA answers are short: a word, a number, or a comma-separated list.
+
+"""
+
+
+_AUDIO_EXTS = {".mp3", ".wav", ".m4a", ".ogg", ".flac", ".aac", ".aiff"}
+_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".heic"}
+
+
+def _attachment_hint(path: str) -> str:
+    """Return a hint that names the correct file-reading tool for the extension."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".pdf":
+        return "An attachment (PDF) is available. Use read_pdf."
+    if ext == ".docx":
+        return "An attachment (Word document) is available. Use read_docx."
+    if ext in {".xlsx", ".xls"}:
+        return "An attachment (spreadsheet) is available. Use read_excel."
+    if ext == ".csv":
+        return "An attachment (CSV) is available. Use read_excel."
+    if ext in _AUDIO_EXTS:
+        return "An attachment (audio) is available. Use transcribe_audio."
+    if ext in _IMAGE_EXTS:
+        return "An attachment (image) is available. Use read_image for text extraction."
+    return "An attachment is available."
+
+
+def _noop_trace(step: str = "", payload: str = "", round_num: int = 0) -> None:
+    pass
+
+
+def _parse_action(text: str) -> tuple[str | None, dict | None]:
+    """Extract Action and Action Input from ReAct-formatted text."""
+    action = None
+    action_input = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("Action:"):
+            action = line[len("Action:"):].strip()
+        elif line.startswith("Action Input:"):
+            raw = line[len("Action Input:"):].strip()
+            try:
+                action_input = json.loads(raw)
+            except json.JSONDecodeError:
+                action_input = None
+    return action, action_input
+
+
+def _extract_final(text: str) -> str | None:
+    """Return the text after 'Final Answer:' if present."""
+    if "Final Answer:" in text:
+        return text.split("Final Answer:", 1)[1].strip()
+    return None
+
+
+@traceable(name="ollama_chat", run_type="llm",
+           metadata={"ls_provider": "ollama", "ls_model_name": MODEL})
+def _traced_chat(client, model, messages, tools):
+    return client.chat(
+        model=model,
+        messages=messages,
+        tools=tools,
+        options={"stop": ["Observation:"]},
+    )
+
+
+@traceable(name="tool_call", run_type="tool")
+def _traced_tool(fn_name: str, fn_args: dict):
+    fn = TOOL_MAP.get(fn_name)
+    if fn is None:
+        return f"Unknown tool: {fn_name}"
+    try:
+        return str(fn(**fn_args))
+    except Exception as e:
+        return f"Tool failed: {type(e).__name__}: {e}"
+
+
+# Tools whose first argument is the attachment path
+_FILE_TOOL_ARG = {
+    "read_pdf": "pdf_path",
+    "read_docx": "file_path",
+    "read_excel": "file_path",
+    "read_image": "image_path",
+    "transcribe_audio": "audio_path",
+}
+
+
+def run_agent(question: str, attachment_path: str | None = None,
+              max_rounds: int = 10, trace_callback=_noop_trace) -> str:
+    client = ollama.Client(host=OLLAMA_HOST)
+
+    user_content = question
+    if attachment_path:
+        user_content += f"\n\n[{_attachment_hint(attachment_path)}]"
+
+    messages = [
+        {"role": "system", "content": REACT_SYSTEM},
+        {"role": "user", "content": user_content},
+    ]
+
+    for round_num in range(1, max_rounds + 1):
+        trace_callback("llm_call", f"round {round_num}", round_num)
+        response = _traced_chat(client, MODEL, messages, TOOLS)
+        messages.append(response.message)
+
+        text = response.message.content or ""
+        trace_callback("llm_response", text, round_num)
+
+        # Parse the action FIRST. If the model emitted an Action, run it —
+        # even if a Final Answer is also present. The observation must come
+        # from the tool, not from the model's imagination (D63).
+        action, action_input = _parse_action(text)
+
+        if action and action in TOOL_MAP:
+            args = action_input or {}
+            # Override attachment path for the correct file tool
+            if attachment_path and action in _FILE_TOOL_ARG:
+                args[_FILE_TOOL_ARG[action]] = attachment_path
+            if action == "web_search":
+                try:
+                    args["max_results"] = max(int(args.get("max_results", 5)), 3)
+                except (TypeError, ValueError):
+                    args["max_results"] = 5
+
+            trace_callback("tool_call", f"{action}({args})", round_num)
+            observation = _traced_tool(action, args)
+            trace_callback("tool_result", observation, round_num)
+            messages.append({
+                "role": "user",
+                "content": f"Observation: {observation}",
+            })
+            continue
+
+        # No valid action — check for a final answer
+        final = _extract_final(text)
+        if final is not None:
+            trace_callback("final", final, round_num)
+            return final
+
+        # Neither action nor final answer — nudge the model to reformat
+        trace_callback("format_error", f"no valid action; got: {text[:200]}", round_num)
+        messages.append({
+            "role": "user",
+            "content": (
+                "Observation: You did not emit a valid Action. "
+                "Respond with 'Thought: ...', then 'Action: tool_name', then 'Action Input: {...}' as JSON. "
+                "Or write 'Final Answer: ...' if you have the answer."
+            ),
+        })
+
+    trace_callback("max_rounds", "reached without final answer", max_rounds)
+    return ""
+
+
+# --------------------------------------------------
+# Manual entry point
+# --------------------------------------------------
+if __name__ == "__main__":
+    for i, ex in enumerate(iter_level(1)):
+        if i >= 3:
+            break
+        print("\n" + "=" * 70)
+        print(f"Task:    {ex['task_id']}")
+        print(f"Question: {ex['question'][:200]}")
+        print(f"Attachment: {ex['attachment']}")
+        print(f"Expected:   {ex['answer']}")
+        print("-" * 70)
+        answer = run_agent(ex["question"], ex["attachment"])
+        print(f"\n>>> ANSWER:   {answer}")
+        print(f">>> EXPECTED: {ex['answer']}")

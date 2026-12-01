@@ -1,0 +1,15 @@
+# ---- Core: Ollama client (talks to Colab endpoint over /api/chat) ----
+ollama
+
+# ---- Web browsing tools (D6, D7) ----
+ddgs
+beautifulsoup4
+requests
+pymupdf
+pdfplumber
+ollama
+faster-whisper
+av<19
+python-docx
+openpyxl
+pandas
