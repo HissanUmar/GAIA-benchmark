@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import json
 
@@ -9,6 +10,7 @@ from config import OLLAMA_HOST, MODEL
 from langsmith import traceable
 import ollama
 from tools import TOOLS, TOOL_MAP
+from tools import web_tools
 from tools.data_loader import iter_level
 
 
@@ -52,6 +54,15 @@ CRITICAL RULES:
 - If the answer requires calculation, use run_python.
 - If unsure whether something exists, search for it before claiming it doesn't.
 - GAIA answers are short: a word, a number, or a comma-separated list.
+- Search results may be followed by an auto-fetched excerpt of the top page.
+  Read it. If it does not contain the answer, fetch_webpage the next relevant URL.
+- For logic puzzles, matching, counting, or anything with several entities
+  (e.g. who gave what to whom), write the data out in run_python and solve it
+  in code. Do not reason through it only in your head.
+- Never answer "unknown" or "none" without trying at least two different search
+  queries and reading at least one full page.
+- Final Answer must be ONLY the answer: no explanation, no units unless asked,
+  no thousands separators for numbers unless asked.
 
 """
 
@@ -82,6 +93,91 @@ def _noop_trace(step: str = "", payload: str = "", round_num: int = 0) -> None:
     pass
 
 
+_GIVEUP = re.compile(
+    r"^(unknown|none|n/?a|not found|cannot determine|can'?t determine|"
+    r"no answer|not available|file not available|insufficient.*)\.?$",
+    re.IGNORECASE,
+)
+_GIVEUP_PHRASES = ("cannot", "can't", "unable to", "not able to", "no information",
+                   "not found", "not available", "insufficient")
+MAX_ANSWER_CHARS = 120
+AUTO_FETCH_CHARS = 3000
+FETCH_MAX_CHARS = 6000
+_STOP = set("the a an of to in on for and or is are was were be by with at from as "
+            "that this which what who whom how many much does did do it its into "
+            "than then if not no please your you use using give answer".split())
+
+
+def _is_giveup(ans: str) -> bool:
+    a = ans.strip().strip("\"'`").strip()
+    if not a or _GIVEUP.match(a):
+        return True
+    low = a.lower()
+    return len(a) < 200 and any(p in low for p in _GIVEUP_PHRASES)
+
+
+def _terms(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", text.lower())
+            if len(w) > 2 and w not in _STOP}
+
+
+def _relevant_excerpt(page: str, terms: set[str], limit: int) -> str:
+    """Return the page if short, else the paragraphs that best match `terms`,
+    kept in original order, up to `limit` chars."""
+    if len(page) <= limit:
+        return page
+    paras = [p for p in re.split(r"\n\s*\n", page) if p.strip()]
+    if len(paras) < 3:  # one giant block: chunk it
+        paras = [page[i:i + 600] for i in range(0, len(page), 600)]
+    scored = []
+    for i, p in enumerate(paras):
+        pt = _terms(p)
+        scored.append((len(pt & terms), i))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    head = paras[0][:400]
+    chosen, used = set(), len(head)
+    for score, i in scored:
+        if i == 0:
+            continue
+        if used + len(paras[i]) > limit:
+            continue
+        chosen.add(i)
+        used += len(paras[i])
+    body = "\n\n".join(paras[i] for i in sorted(chosen))
+    return f"{head}\n\n[... excerpt: most relevant parts of a {len(page)}-char page ...]\n\n{body}"
+
+
+def _first_url(search_obs: str, skip: set[str]) -> str | None:
+    """First result URL worth auto-fetching: not seen, not YouTube, and only
+    returned as a snippet (the search service already fetched the others)."""
+    for m in re.finditer(r"^URL:\s*(\S+)\nText \((snippet|page excerpt)\)",
+                         search_obs, re.MULTILINE):
+        url, kind = m.group(1), m.group(2)
+        if kind == "page excerpt" or url in skip:
+            continue
+        if any(h in url for h in ("youtube.com", "youtu.be")):
+            continue
+        return url
+    return None
+
+
+def _clean_final(ans: str) -> str:
+    """First non-empty line, stripped of wrapping quotes and trailing period."""
+    for line in ans.splitlines():
+        line = line.strip()
+        if line:
+            ans = line
+            break
+    else:
+        return ""
+    ans = re.sub(r"^\*+|\*+$", "", ans).strip()
+    if ans.endswith(".") and len(ans.split()) <= 8:
+        ans = ans[:-1].rstrip()
+    if len(ans) > 1 and ans[0] == ans[-1] and ans[0] in "\"'`":
+        ans = ans[1:-1].strip()
+    return ans
+
+
 def _parse_action(text: str) -> tuple[str | None, dict | None]:
     """Extract Action and Action Input from ReAct-formatted text."""
     action = None
@@ -102,7 +198,8 @@ def _parse_action(text: str) -> tuple[str | None, dict | None]:
 def _extract_final(text: str) -> str | None:
     """Return the text after 'Final Answer:' if present."""
     if "Final Answer:" in text:
-        return text.split("Final Answer:", 1)[1].strip()
+        # Last occurrence: models sometimes revise mid-response.
+        return text.rsplit("Final Answer:", 1)[1].strip()
     return None
 
 
@@ -139,7 +236,7 @@ _FILE_TOOL_ARG = {
 
 
 def run_agent(question: str, attachment_path: str | None = None,
-              max_rounds: int = 10, trace_callback=_noop_trace) -> str:
+              max_rounds: int = 12, trace_callback=_noop_trace) -> str:
     client = ollama.Client(host=OLLAMA_HOST)
 
     user_content = question
@@ -150,6 +247,12 @@ def run_agent(question: str, attachment_path: str | None = None,
         {"role": "system", "content": REACT_SYSTEM},
         {"role": "user", "content": user_content},
     ]
+
+    fetched: set[str] = set()
+    tool_uses: dict[str, int] = {}
+    giveup_nudged = False
+    length_nudged = False
+    q_terms = _terms(question)
 
     for round_num in range(1, max_rounds + 1):
         trace_callback("llm_call", f"round {round_num}", round_num)
@@ -177,6 +280,32 @@ def run_agent(question: str, attachment_path: str | None = None,
 
             trace_callback("tool_call", f"{action}({args})", round_num)
             observation = _traced_tool(action, args)
+            tool_uses[action] = tool_uses.get(action, 0) + 1
+
+            if action == "web_search":
+                m = web_tools.LAST_SEARCH_META
+                trace_callback("search_diag",
+                               f"status={m.get('status')} reason={m.get('reason')!r} "
+                               f"total={m.get('total')}s", round_num)
+
+            if action == "fetch_webpage":
+                fetched.add(str(args.get("url", "")))
+                observation = _relevant_excerpt(observation, q_terms, FETCH_MAX_CHARS)
+
+            # Auto-fetch the top unseen result so the answer page is actually read.
+            if action == "web_search" and not observation.startswith(
+                    ("search unavailable", "Search failed", "No results")):
+                url = _first_url(observation, fetched)
+                if url:
+                    fetched.add(url)
+                    page = _traced_tool("fetch_webpage", {"url": url})
+                    trace_callback("auto_fetch", f"fetch_webpage({url})", round_num)
+                    if not page.startswith("Fetch failed"):
+                        terms = q_terms | _terms(str(args.get("query", "")))
+                        observation += (f"\n\n=== Auto-fetched top result: {url} ===\n"
+                                        + _relevant_excerpt(page, terms, AUTO_FETCH_CHARS))
+                        tool_uses["fetch_webpage"] = tool_uses.get("fetch_webpage", 0) + 1
+
             trace_callback("tool_result", observation, round_num)
             messages.append({
                 "role": "user",
@@ -187,6 +316,34 @@ def run_agent(question: str, attachment_path: str | None = None,
         # No valid action — check for a final answer
         final = _extract_final(text)
         if final is not None:
+            rounds_left = max_rounds - round_num
+
+            # Guard 1: giving up too early
+            if _is_giveup(final) and not giveup_nudged and rounds_left >= 2:
+                giveup_nudged = True
+                trace_callback("guard", f"give-up rejected: {final[:100]}", round_num)
+                if attachment_path:
+                    hint = ("Re-read the attached file carefully and, if needed, process "
+                            "its contents with run_python. The answer is derivable from it.")
+                else:
+                    hint = ("Try a DIFFERENT web_search query (fewer, more specific keywords), "
+                            "then fetch_webpage on the most relevant URL and read it.")
+                messages.append({"role": "user", "content":
+                    f"Observation: Do not give up yet. GAIA questions always have an answer. {hint} "
+                    "If you truly cannot find it, give your single best guess as the Final Answer."})
+                continue
+
+            # Guard 2: rambling / overlong answer
+            if (len(final) > MAX_ANSWER_CHARS or "\n" in final.strip()) and not length_nudged:
+                length_nudged = True
+                trace_callback("guard", f"overlong answer ({len(final)} chars)", round_num)
+                messages.append({"role": "user", "content":
+                    "Observation: Your Final Answer is too long. Reply with ONLY "
+                    "'Final Answer: <answer>' where the answer is a word, number, name, "
+                    "or short comma-separated list. No explanation."})
+                continue
+
+            final = _clean_final(final)
             trace_callback("final", final, round_num)
             return final
 
@@ -201,7 +358,22 @@ def run_agent(question: str, attachment_path: str | None = None,
             ),
         })
 
-    trace_callback("max_rounds", "reached without final answer", max_rounds)
+    # Out of rounds: force one last best-guess answer instead of returning empty.
+    trace_callback("max_rounds", "reached without final answer; forcing best guess", max_rounds)
+    messages.append({"role": "user", "content":
+        "Observation: No more tool calls allowed. Based on everything above, reply now with "
+        "ONLY 'Final Answer: <your best answer>'."})
+    try:
+        response = _traced_chat(client, MODEL, messages, TOOLS)
+        text = response.message.content or ""
+        trace_callback("llm_response", text, max_rounds + 1)
+        final = _extract_final(text)
+        if final is not None:
+            final = _clean_final(final)
+            trace_callback("final", final, max_rounds + 1)
+            return final
+    except Exception as e:
+        trace_callback("error", f"forced answer failed: {type(e).__name__}: {e}", max_rounds + 1)
     return ""
 
 

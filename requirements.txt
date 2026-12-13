@@ -13,3 +13,5 @@ av<19
 python-docx
 openpyxl
 pandas
+dotenv
+datasets

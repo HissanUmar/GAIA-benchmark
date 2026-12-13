@@ -150,17 +150,29 @@ def read_docx(file_path: str) -> str:
     except Exception as e:
         return f"Failed to open .docx: {type(e).__name__}: {e}"
 
+    # Walk the body in document order so tables stay under their headings.
+    from docx.table import Table
+    from docx.text.paragraph import Paragraph
+
     parts = []
-
-    for para in doc.paragraphs:
-        if para.text.strip():
-            parts.append(para.text)
-
-    for table in doc.tables:
-        for row in table.rows:
-            cells = [cell.text.strip() for cell in row.cells]
-            if any(cells):
-                parts.append(" | ".join(cells))
+    for child in doc.element.body.iterchildren():
+        tag = child.tag.rsplit("}", 1)[-1]
+        if tag == "p":
+            text = Paragraph(child, doc).text
+            if text.strip():
+                parts.append(text.strip())
+        elif tag == "tbl":
+            parts.append("[table]")
+            for row in Table(child, doc).rows:
+                cells, seen = [], set()
+                for cell in row.cells:
+                    if id(cell._tc) in seen:  # merged cells repeat the same element
+                        continue
+                    seen.add(id(cell._tc))
+                    cells.append(cell.text.strip())
+                if any(cells):
+                    parts.append(" | ".join(cells))
+            parts.append("[/table]")
 
     if not parts:
         return "Document contained no readable text."
